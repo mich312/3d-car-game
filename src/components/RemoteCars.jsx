@@ -1,13 +1,14 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
-import * as THREE from 'three';
 import CarModel from './CarModel.jsx';
+import { SuspensionPose, wheelOffsets } from '../suspension.js';
 import { remoteStates } from '../net.js';
 import { useStore } from '../store.js';
-import { hubNormal } from '../../shared/terrain.js';
+import { hubHeight } from '../../shared/terrain.js';
+import { CAR_TYPES, DEFAULT_CAR } from '../../shared/config.js';
 
 const TWO_PI = Math.PI * 2;
-const UP = new THREE.Vector3(0, 1, 0);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const lerpAngle = (a, b, t) => {
   let d = (b - a) % TWO_PI;
   if (d > Math.PI) d -= TWO_PI;
@@ -23,11 +24,11 @@ function RemoteCar({ info }) {
   const boostRef = useRef(false);
   const driftRef = useRef(0);
   const yawRef = useRef(0);
-  const nrm = useRef({ x: 0, y: 1, z: 0 });
-  const nrmV = useRef(new THREE.Vector3(0, 1, 0));
-  const qYaw = useRef(new THREE.Quaternion());
-  const qTilt = useRef(new THREE.Quaternion());
-  const qGoal = useRef(new THREE.Quaternion());
+  const lastY = useRef(0);
+  const suspension = useMemo(() => {
+    const { halfL, halfW } = wheelOffsets((CAR_TYPES[info.car] || CAR_TYPES[DEFAULT_CAR]).shape);
+    return new SuspensionPose(halfL, halfW);
+  }, [info.car]);
 
   useFrame((_, dt) => {
     const s = remoteStates.get(info.id);
@@ -45,17 +46,30 @@ function RemoteCar({ info }) {
     speedRef.current = s.speed;
     boostRef.current = !!s.boost;
 
-    // pose: yaw + terrain tilt in the hub (same shared height field)
-    qYaw.current.setFromAxisAngle(UP, newYaw);
-    if (useStore.getState().mode === 'hub') {
-      hubNormal(g.position.x, g.position.z, nrm.current);
-      nrmV.current.set(nrm.current.x, nrm.current.y, nrm.current.z);
-      qTilt.current.setFromUnitVectors(UP, nrmV.current);
-      qGoal.current.multiplyQuaternions(qTilt.current, qYaw.current);
-    } else {
-      qGoal.current.copy(qYaw.current);
-    }
-    g.quaternion.slerp(qGoal.current, t);
+    // pose: same wheel-contact suspension as the local car. Grounded uses a
+    // loose threshold since the interpolated y trails the server state; a car
+    // that's clearly airborne holds its flight attitude instead of inheriting
+    // the tilt of the terrain far below it.
+    const inHub = useStore.getState().mode === 'hub';
+    const { x, y, z } = g.position;
+    const vyEst = dt > 0 ? clamp((y - lastY.current) / dt, -50, 50) : 0;
+    lastY.current = y;
+    const grounded = !inHub || y <= hubHeight(x, z, y) + 1.5;
+    suspension.update(
+      g.quaternion,
+      dt,
+      x,
+      y,
+      z,
+      newYaw,
+      grounded,
+      inHub ? (wx, wz) => hubHeight(wx, wz, y) : () => 0,
+      {
+        vy: vyEst,
+        planarSpeed: Math.abs(s.speed),
+        pitchBias: s.boost ? 0.05 : 0,
+      }
+    );
   });
 
   return (

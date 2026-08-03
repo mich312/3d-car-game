@@ -2,6 +2,7 @@ import React, { useRef, useEffect } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import CarModel from './CarModel.jsx';
+import { SuspensionPose, wheelOffsets } from '../suspension.js';
 import { input, installKeyboard } from '../input.js';
 import { dayTime, sampleSky, createSkySample } from '../dayNight.js';
 import { localState, remoteStates, sendBump, sendPortal, sendTrick } from '../net.js';
@@ -26,7 +27,6 @@ import {
 import {
   hubHeight,
   hubGradient,
-  hubNormal,
   roofAt,
   decorationsForChunk,
   CHUNK_SIZE,
@@ -52,7 +52,6 @@ const GRAVITY = 30;
 const SLOPE_PULL = 11; // downhill acceleration on terrain
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const UP = new THREE.Vector3(0, 1, 0);
 
 // Crystals in the hub double as charging stations: touching one refills
 // nitro and pays a couple of coins (per-crystal cooldown).
@@ -93,7 +92,12 @@ export default function PlayerCar() {
   const color = useStore((s) => (s.myId ? s.players[s.myId]?.color : '#ff4757')) || '#ff4757';
   const infected = useStore((s) => s.mode === 'tag' && s.infected.includes(s.myId));
   const carType = useStore((s) => s.carType);
+  const shape = (CAR_TYPES[carType] || CAR_TYPES[DEFAULT_CAR]).shape;
   const stats = (CAR_TYPES[carType] || CAR_TYPES[DEFAULT_CAR]).stats;
+  const suspension = React.useMemo(() => {
+    const { halfL, halfW } = wheelOffsets(shape);
+    return new SuspensionPose(halfL, halfW);
+  }, [carType]); // eslint-disable-line react-hooks/exhaustive-deps
   const gateArrow = useRef();
 
   // Mutable physics state (never triggers React)
@@ -124,11 +128,6 @@ export default function PlayerCar() {
   const tmp = useRef(new THREE.Vector3());
   const camGoal = useRef(new THREE.Vector3());
   const grad = useRef({ x: 0, z: 0 });
-  const nrm = useRef({ x: 0, y: 1, z: 0 });
-  const nrmV = useRef(new THREE.Vector3(0, 1, 0));
-  const qYaw = useRef(new THREE.Quaternion());
-  const qTilt = useRef(new THREE.Quaternion());
-  const qGoal = useRef(new THREE.Quaternion());
 
   useFrame((state, rawDt) => {
     const st = useStore.getState();
@@ -185,6 +184,7 @@ export default function PlayerCar() {
       });
       addShake(0.12 + hard * 0.4);
       playThud(hard);
+      suspension.land(vyImpact);
       if (hard > 0.5) {
         crashRef.current.mag = Math.min(1, hard);
         crashRef.current.t = 0;
@@ -208,6 +208,7 @@ export default function PlayerCar() {
       yaw.current = localState.yaw;
       air.current.active = false;
       air.current.t = 0;
+      suspension.reset();
       portalCooldown.current = 2;
       camera.position.set(p.x - Math.sin(yaw.current) * 12, p.y + 7, p.z - Math.cos(yaw.current) * 12);
     }
@@ -267,6 +268,13 @@ export default function PlayerCar() {
       v.z -= grad.current.z * SLOPE_PULL * dt;
     }
 
+    // --- parking brake: a stopped RC car holds still instead of creeping
+    //     forever on residual velocity (or sliding off mild slopes) ---
+    if (grounded && throttle === 0 && brake === 0 && !boosting && v.lengthSq() < 0.5) {
+      const slope = inHub ? Math.hypot(grad.current.x, grad.current.z) : 0;
+      if (slope < 0.32) v.set(0, 0, 0); // really steep faces still slide
+    }
+
     // --- speed caps ---
     const maxF = (boosting ? BOOST_MAX_SPEED : MAX_SPEED) * stats.speed;
     fSpeed = v.dot(fwd.current);
@@ -281,6 +289,8 @@ export default function PlayerCar() {
     yaw.current += steer * STEER_RATE * (input.drift ? 1.45 : 1) * speedFactor * airFactor * dt;
 
     // --- integrate planar + vertical ---
+    const px0 = p.x;
+    const pz0 = p.z;
     p.x += v.x * dt;
     p.z += v.z * dt;
     if (inHub) {
@@ -307,18 +317,34 @@ export default function PlayerCar() {
       p.y += vy.current * dt;
       const h = hubHeight(p.x, p.z, p.y);
       if (p.y <= h) {
-        if (air.current.active && air.current.t > 0.45) {
-          p.y = h; // settle first so the rooftop check sees the final spot
-          onLanding(
-            air.current.t,
-            Math.hypot(p.x - air.current.x, p.z - air.current.z),
-            vy.current,
-            air.current.spin
-          );
+        // Only surface risen less than this step's fall + slope climb is
+        // ground. Anything taller (the side face of a ramp wedge, a ledge)
+        // is a wall — bounce off it instead of teleporting up the face.
+        const fell = Math.max(0, -vy.current) * dt;
+        const rose = Math.max(0, grad.current.x * v.x + grad.current.z * v.z) * dt;
+        if (h - p.y > fell + rose + 0.6) {
+          p.x = px0;
+          p.z = pz0;
+          const d = Math.hypot(v.x, v.z);
+          if (d > 0.01) {
+            onImpact(d, p.x + (v.x / d) * CAR_RADIUS, p.y + 0.6, p.z + (v.z / d) * CAR_RADIUS, -v.x / d, -v.z / d);
+          }
+          v.x *= -0.35;
+          v.z *= -0.35;
+        } else {
+          if (air.current.active && air.current.t > 0.45) {
+            p.y = h; // settle first so the rooftop check sees the final spot
+            onLanding(
+              air.current.t,
+              Math.hypot(p.x - air.current.x, p.z - air.current.z),
+              vy.current,
+              air.current.spin
+            );
+          }
+          air.current.active = false;
+          p.y = h;
+          vy.current = 0;
         }
-        air.current.active = false;
-        p.y = h;
-        vy.current = 0;
       }
     } else {
       p.y = 0;
@@ -536,20 +562,26 @@ export default function PlayerCar() {
     }
     const frameDt = Math.min(rawDt, 0.12);
 
-    // --- pose: yaw + terrain tilt ---
+    // --- pose: yaw + wheel-contact suspension springs ---
     if (group.current) {
       group.current.position.copy(p);
-      qYaw.current.setFromAxisAngle(UP, yaw.current);
-      const groundedNow = !inHub || p.y <= hubHeight(p.x, p.z) + 0.25;
-      if (inHub && groundedNow) {
-        hubNormal(p.x, p.z, nrm.current);
-        nrmV.current.set(nrm.current.x, nrm.current.y, nrm.current.z);
-        qTilt.current.setFromUnitVectors(UP, nrmV.current);
-        qGoal.current.multiplyQuaternions(qTilt.current, qYaw.current);
-      } else {
-        qGoal.current.copy(qYaw.current);
-      }
-      group.current.quaternion.slerp(qGoal.current, Math.min(1, 10 * frameDt));
+      const groundedNow = !inHub || p.y <= hubHeight(p.x, p.z, p.y) + 0.3;
+      suspension.update(
+        group.current.quaternion,
+        frameDt,
+        p.x,
+        p.y,
+        p.z,
+        yaw.current,
+        groundedNow,
+        inHub ? (wx, wz) => hubHeight(wx, wz, p.y) : () => 0,
+        {
+          vy: vy.current,
+          planarSpeed: Math.hypot(v.x, v.z),
+          // weight transfer: squat under throttle/boost, dive under braking
+          pitchBias: (boosting ? 0.05 : 0) + input.throttle * 0.03,
+        }
+      );
     }
     speedRef.current = fSpeed;
 
