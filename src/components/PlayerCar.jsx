@@ -2,6 +2,9 @@ import React, { useRef, useEffect } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import CarModel from './CarModel.jsx';
+import { SuspensionPose, wheelOffsets } from '../suspension.js';
+import { input, installKeyboard } from '../input.js';
+import { dayTime, sampleSky, createSkySample } from '../dayNight.js';
 import { localState, remoteStates, sendBump, sendPortal, sendTrick } from '../net.js';
 import { burstFX, addShake, shake } from '../fx.js';
 import { playCrash, playThud, playCoin, playKnock, setBoost } from '../sound.js';
@@ -18,14 +21,12 @@ import {
   HUB_PORTALS,
   PORTAL_RADIUS,
   ARENA_EXIT,
-  GAMES,
   CAR_TYPES,
   DEFAULT_CAR,
 } from '../../shared/config.js';
 import {
   hubHeight,
   hubGradient,
-  hubNormal,
   roofAt,
   decorationsForChunk,
   CHUNK_SIZE,
@@ -51,7 +52,6 @@ const GRAVITY = 30;
 const SLOPE_PULL = 11; // downhill acceleration on terrain
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const UP = new THREE.Vector3(0, 1, 0);
 
 // Crystals in the hub double as charging stations: touching one refills
 // nitro and pays a couple of coins (per-crystal cooldown).
@@ -81,56 +81,23 @@ function chargeCrystals(px, pz, onCharge) {
   }
 }
 
-function useKeys() {
-  const keys = useRef({ up: false, down: false, left: false, right: false, boost: false, drift: false });
-  useEffect(() => {
-    const map = {
-      KeyW: 'up',
-      ArrowUp: 'up',
-      KeyS: 'down',
-      ArrowDown: 'down',
-      KeyA: 'left',
-      ArrowLeft: 'left',
-      KeyD: 'right',
-      ArrowRight: 'right',
-      ShiftLeft: 'boost',
-      ShiftRight: 'boost',
-      Space: 'drift',
-    };
-    // quick travel: 1-4 jump into a minigame, 0 returns to the hub
-    const travel = { Digit1: GAMES[0], Digit2: GAMES[1], Digit3: GAMES[2], Digit4: GAMES[3], Digit0: 'hub' };
-    const down = (e) => {
-      const k = map[e.code];
-      if (k) {
-        keys.current[k] = true;
-        if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
-      }
-      if (travel[e.code]) sendPortal(travel[e.code]);
-    };
-    const up = (e) => {
-      const k = map[e.code];
-      if (k) keys.current[k] = false;
-    };
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
-    return () => {
-      window.removeEventListener('keydown', down);
-      window.removeEventListener('keyup', up);
-    };
-  }, []);
-  return keys;
-}
-
 export default function PlayerCar() {
   const group = useRef();
-  const keys = useKeys();
+  const headlights = useRef();
+  useEffect(() => installKeyboard(), []);
   const { camera } = useThree();
+  const nightSample = useRef(createSkySample());
 
   const myId = useStore((s) => s.myId);
   const color = useStore((s) => (s.myId ? s.players[s.myId]?.color : '#ff4757')) || '#ff4757';
   const infected = useStore((s) => s.mode === 'tag' && s.infected.includes(s.myId));
   const carType = useStore((s) => s.carType);
+  const shape = (CAR_TYPES[carType] || CAR_TYPES[DEFAULT_CAR]).shape;
   const stats = (CAR_TYPES[carType] || CAR_TYPES[DEFAULT_CAR]).stats;
+  const suspension = React.useMemo(() => {
+    const { halfL, halfW } = wheelOffsets(shape);
+    return new SuspensionPose(halfL, halfW);
+  }, [carType]); // eslint-disable-line react-hooks/exhaustive-deps
   const gateArrow = useRef();
 
   // Mutable physics state (never triggers React)
@@ -161,16 +128,10 @@ export default function PlayerCar() {
   const tmp = useRef(new THREE.Vector3());
   const camGoal = useRef(new THREE.Vector3());
   const grad = useRef({ x: 0, z: 0 });
-  const nrm = useRef({ x: 0, y: 1, z: 0 });
-  const nrmV = useRef(new THREE.Vector3(0, 1, 0));
-  const qYaw = useRef(new THREE.Quaternion());
-  const qTilt = useRef(new THREE.Quaternion());
-  const qGoal = useRef(new THREE.Quaternion());
 
   useFrame((state, rawDt) => {
     const st = useStore.getState();
     const inHub = st.mode === 'hub';
-    const k = keys.current;
     const p = pos.current;
     const v = vel.current;
     let fSpeed = 0;
@@ -223,6 +184,7 @@ export default function PlayerCar() {
       });
       addShake(0.12 + hard * 0.4);
       playThud(hard);
+      suspension.land(vyImpact);
       if (hard > 0.5) {
         crashRef.current.mag = Math.min(1, hard);
         crashRef.current.t = 0;
@@ -246,6 +208,7 @@ export default function PlayerCar() {
       yaw.current = localState.yaw;
       air.current.active = false;
       air.current.t = 0;
+      suspension.reset();
       portalCooldown.current = 2;
       camera.position.set(p.x - Math.sin(yaw.current) * 12, p.y + 7, p.z - Math.cos(yaw.current) * 12);
     }
@@ -263,15 +226,15 @@ export default function PlayerCar() {
     const inWater = inHub && groundH < WATER_LEVEL && p.y < WATER_LEVEL + 0.5;
 
     // --- boost ---
-    boosting = k.boost && nitro.current > 0 && fSpeed > 2 && !inWater;
+    boosting = input.boost && nitro.current > 0 && fSpeed > 2 && !inWater;
     if (boosting) nitro.current = Math.max(0, nitro.current - (NITRO_DRAIN / stats.nitro) * dt);
     else nitro.current = Math.min(100, nitro.current + NITRO_REGEN * dt);
     boostRef.current = boosting;
 
     // --- throttle (weak in the air, sluggish in water) ---
     const engine = ENGINE * stats.accel;
-    const throttle = k.up ? 1 : 0;
-    const brake = k.down ? 1 : 0;
+    const throttle = Math.max(0, input.throttle);
+    const brake = Math.max(0, -input.throttle);
     let thrust = throttle * engine - brake * (fSpeed > 1 ? engine * 0.9 : REVERSE);
     if (boosting) thrust += BOOST_THRUST * stats.accel;
     if (!grounded) thrust *= 0.12;
@@ -286,7 +249,7 @@ export default function PlayerCar() {
     fSpeed = v.dot(fwd.current);
     tmp.current.copy(fwd.current).multiplyScalar(fSpeed);
     const lat = v.sub(tmp.current); // v is now lateral only
-    const grip = (!grounded ? 0.4 : k.drift ? DRIFT_GRIP : GRIP) * stats.grip;
+    const grip = (!grounded ? 0.4 : input.drift ? DRIFT_GRIP : GRIP) * stats.grip;
     lat.multiplyScalar(1 / (1 + grip * dt));
     driftRef.current = clamp(lat.length() / 12, 0, 1);
     v.add(tmp.current);
@@ -305,6 +268,13 @@ export default function PlayerCar() {
       v.z -= grad.current.z * SLOPE_PULL * dt;
     }
 
+    // --- parking brake: a stopped RC car holds still instead of creeping
+    //     forever on residual velocity (or sliding off mild slopes) ---
+    if (grounded && throttle === 0 && brake === 0 && !boosting && v.lengthSq() < 0.5) {
+      const slope = inHub ? Math.hypot(grad.current.x, grad.current.z) : 0;
+      if (slope < 0.32) v.set(0, 0, 0); // really steep faces still slide
+    }
+
     // --- speed caps ---
     const maxF = (boosting ? BOOST_MAX_SPEED : MAX_SPEED) * stats.speed;
     fSpeed = v.dot(fwd.current);
@@ -312,13 +282,15 @@ export default function PlayerCar() {
     if (fSpeed < -12) v.addScaledVector(fwd.current, -12 - fSpeed);
 
     // --- steering (reduced mid-air, unless drifting: SPACE whips spins) ---
-    const steer = (k.left ? 1 : 0) - (k.right ? 1 : 0);
+    const steer = input.steer;
     steerRef.current = steer;
     const speedFactor = clamp(Math.abs(fSpeed) / 8, 0, 1) * Math.sign(fSpeed || 1);
-    const airFactor = grounded ? 1 : k.drift ? 1.25 : 0.35;
-    yaw.current += steer * STEER_RATE * (k.drift ? 1.45 : 1) * speedFactor * airFactor * dt;
+    const airFactor = grounded ? 1 : input.drift ? 1.25 : 0.35;
+    yaw.current += steer * STEER_RATE * (input.drift ? 1.45 : 1) * speedFactor * airFactor * dt;
 
     // --- integrate planar + vertical ---
+    const px0 = p.x;
+    const pz0 = p.z;
     p.x += v.x * dt;
     p.z += v.z * dt;
     if (inHub) {
@@ -345,18 +317,34 @@ export default function PlayerCar() {
       p.y += vy.current * dt;
       const h = hubHeight(p.x, p.z, p.y);
       if (p.y <= h) {
-        if (air.current.active && air.current.t > 0.45) {
-          p.y = h; // settle first so the rooftop check sees the final spot
-          onLanding(
-            air.current.t,
-            Math.hypot(p.x - air.current.x, p.z - air.current.z),
-            vy.current,
-            air.current.spin
-          );
+        // Only surface risen less than this step's fall + slope climb is
+        // ground. Anything taller (the side face of a ramp wedge, a ledge)
+        // is a wall — bounce off it instead of teleporting up the face.
+        const fell = Math.max(0, -vy.current) * dt;
+        const rose = Math.max(0, grad.current.x * v.x + grad.current.z * v.z) * dt;
+        if (h - p.y > fell + rose + 0.6) {
+          p.x = px0;
+          p.z = pz0;
+          const d = Math.hypot(v.x, v.z);
+          if (d > 0.01) {
+            onImpact(d, p.x + (v.x / d) * CAR_RADIUS, p.y + 0.6, p.z + (v.z / d) * CAR_RADIUS, -v.x / d, -v.z / d);
+          }
+          v.x *= -0.35;
+          v.z *= -0.35;
+        } else {
+          if (air.current.active && air.current.t > 0.45) {
+            p.y = h; // settle first so the rooftop check sees the final spot
+            onLanding(
+              air.current.t,
+              Math.hypot(p.x - air.current.x, p.z - air.current.z),
+              vy.current,
+              air.current.spin
+            );
+          }
+          air.current.active = false;
+          p.y = h;
+          vy.current = 0;
         }
-        air.current.active = false;
-        p.y = h;
-        vy.current = 0;
       }
     } else {
       p.y = 0;
@@ -574,22 +562,36 @@ export default function PlayerCar() {
     }
     const frameDt = Math.min(rawDt, 0.12);
 
-    // --- pose: yaw + terrain tilt ---
+    // --- pose: yaw + wheel-contact suspension springs ---
     if (group.current) {
       group.current.position.copy(p);
-      qYaw.current.setFromAxisAngle(UP, yaw.current);
-      const groundedNow = !inHub || p.y <= hubHeight(p.x, p.z) + 0.25;
-      if (inHub && groundedNow) {
-        hubNormal(p.x, p.z, nrm.current);
-        nrmV.current.set(nrm.current.x, nrm.current.y, nrm.current.z);
-        qTilt.current.setFromUnitVectors(UP, nrmV.current);
-        qGoal.current.multiplyQuaternions(qTilt.current, qYaw.current);
-      } else {
-        qGoal.current.copy(qYaw.current);
-      }
-      group.current.quaternion.slerp(qGoal.current, Math.min(1, 10 * frameDt));
+      const groundedNow = !inHub || p.y <= hubHeight(p.x, p.z, p.y) + 0.3;
+      suspension.update(
+        group.current.quaternion,
+        frameDt,
+        p.x,
+        p.y,
+        p.z,
+        yaw.current,
+        groundedNow,
+        inHub ? (wx, wz) => hubHeight(wx, wz, p.y) : () => 0,
+        {
+          vy: vy.current,
+          planarSpeed: Math.hypot(v.x, v.z),
+          // weight transfer: squat under throttle/boost, dive under braking
+          pitchBias: (boosting ? 0.05 : 0) + input.throttle * 0.03,
+        }
+      );
     }
     speedRef.current = fSpeed;
+
+    // --- headlights: fade on after dusk, off by day (tied to the cycle) ---
+    if (headlights.current) {
+      sampleSky(dayTime(state.clock.elapsedTime), nightSample.current);
+      const night = 1 - nightSample.current.dayFactor;
+      headlights.current.intensity = night * 90;
+      headlights.current.visible = night > 0.03;
+    }
 
     // --- boost hiss follows the nitro state ---
     if (boosting !== prevBoost.current) {
@@ -669,6 +671,15 @@ export default function PlayerCar() {
         driftRef={driftRef}
         crashRef={crashRef}
         infected={infected}
+      />
+      {/* headlights: a warm forward spill that lights the road at night */}
+      <pointLight
+        ref={headlights}
+        position={[0, 1.1, 2.4]}
+        color="#fff0cf"
+        distance={30}
+        decay={2}
+        intensity={0}
       />
       {/* next-gate pointer (race mode only) */}
       <group ref={gateArrow} position={[0, 3.4, 0]} visible={false}>
